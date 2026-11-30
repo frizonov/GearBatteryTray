@@ -442,9 +442,8 @@ namespace MouseBatteryTray
                 var readings = new List<DeviceReading>();
                 try
                 {
-                    var mouse = HidBatteryReader.Query8kMouse();
-                    if (mouse != null)
-                        readings.Add(mouse);
+                    var hidDevices = HidBatteryReader.QueryAllHidDevices();
+                    readings.AddRange(hidDevices);
                 }
                 catch { }
 
@@ -1147,6 +1146,27 @@ namespace MouseBatteryTray
         [DllImport("hid.dll", SetLastError = true)]
         static extern int HidP_GetCaps(IntPtr preparsedData, out HIDP_CAPS capabilities);
 
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern bool HidD_GetAttributes(SafeFileHandle hidDeviceObject, ref HIDD_ATTRIBUTES attributes);
+
+        [DllImport("hid.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool HidD_GetProductString(SafeFileHandle hidDeviceObject, StringBuilder buffer, uint bufferLength);
+
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern bool HidD_SetFeature(SafeFileHandle hidDeviceObject, byte[] reportBuffer, int reportBufferLength);
+
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern bool HidD_GetFeature(SafeFileHandle hidDeviceObject, byte[] reportBuffer, int reportBufferLength);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct HIDD_ATTRIBUTES
+        {
+            public uint Size;
+            public ushort VendorID;
+            public ushort ProductID;
+            public ushort VersionNumber;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         struct SP_DEVICE_INTERFACE_DATA
         {
@@ -1187,15 +1207,23 @@ namespace MouseBatteryTray
         const uint GENERIC_WRITE = 0x40000000;
         const uint FILE_FLAG_OVERLAPPED = 0x40000000;
 
-        public static DeviceReading Query8kMouse()
+        static readonly ushort[] CompxVids = { 0x373B, 0x3710, 0x3554, 0x1D57 };
+
+        public static List<DeviceReading> QueryAllHidDevices()
         {
+            var results = new List<DeviceReading>();
+            var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
             Guid hidGuid;
             HidD_GetHidGuid(out hidGuid);
             IntPtr devInfo = SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
             if (devInfo == new IntPtr(-1))
-                return null;
+                return results;
 
-            bool donglePresent = false;
+            bool compxDonglePresent = false;
+            string compxFallbackId = null;
+            string compxFallbackName = null;
+
             try
             {
                 uint idx = 0;
@@ -1218,13 +1246,68 @@ namespace MouseBatteryTray
                             continue;
 
                         string path = Marshal.PtrToStringAuto(IntPtr.Add(detailBuf, 4));
-                        if (path == null || path.IndexOf("vid_373b", StringComparison.OrdinalIgnoreCase) < 0)
+                        if (string.IsNullOrEmpty(path))
                             continue;
 
-                        donglePresent = true;
-                        var reading = TryReadFromPath(path);
-                        if (reading != null)
-                            return reading;
+                        bool isCompx = false;
+                        foreach (ushort vid in CompxVids)
+                        {
+                            if (path.IndexOf("vid_" + vid.ToString("x4"), StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                isCompx = true;
+                                break;
+                            }
+                        }
+                        bool isLogitech = path.IndexOf("vid_046d", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool isRazer = path.IndexOf("vid_1532", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (!isCompx && !isLogitech && !isRazer)
+                            continue;
+
+                        using (var h = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero))
+                        {
+                            if (h.IsInvalid)
+                                continue;
+
+                            var attr = new HIDD_ATTRIBUTES { Size = (uint)Marshal.SizeOf(typeof(HIDD_ATTRIBUTES)) };
+                            if (!HidD_GetAttributes(h, ref attr))
+                                continue;
+
+                            IntPtr ppd;
+                            if (!HidD_GetPreparsedData(h, out ppd))
+                                continue;
+
+                            HIDP_CAPS caps;
+                            try { HidP_GetCaps(ppd, out caps); }
+                            finally { HidD_FreePreparsedData(ppd); }
+
+                            var prodBuf = new StringBuilder(128);
+                            string prodName = HidD_GetProductString(h, prodBuf, 128) ? prodBuf.ToString().Trim() : null;
+
+                            if (isCompx)
+                            {
+                                compxDonglePresent = true;
+                                compxFallbackId = "HID_" + attr.VendorID.ToString("X4") + "_MOUSE";
+                                compxFallbackName = !string.IsNullOrEmpty(prodName) ? prodName : "Мышь 2.4G / 8K";
+
+                                if (caps.UsagePage == 0xFF02 && caps.OutputReportByteLength >= 17 && caps.InputReportByteLength >= 17)
+                                {
+                                    var r = TryReadCompx(h, caps, attr.VendorID, prodName);
+                                    if (r != null && seenIds.Add(r.Id))
+                                        results.Add(r);
+                                }
+                            }
+                            else if (isLogitech && caps.UsagePage == 0xFF00 && caps.OutputReportByteLength >= 20 && caps.InputReportByteLength >= 20)
+                            {
+                                TryReadLogitechHidPP(h, caps, attr.ProductID, prodName, results, seenIds);
+                            }
+                            else if (isRazer && caps.FeatureReportByteLength >= 91)
+                            {
+                                var r = TryReadRazer(h, caps, attr.ProductID, prodName);
+                                if (r != null && seenIds.Add(r.Id))
+                                    results.Add(r);
+                            }
+                        }
                     }
                     finally
                     {
@@ -1237,81 +1320,227 @@ namespace MouseBatteryTray
                 SetupDiDestroyDeviceInfoList(devInfo);
             }
 
-            if (donglePresent)
+            if (compxDonglePresent && compxFallbackId != null && !seenIds.Contains(compxFallbackId))
             {
-                return new DeviceReading
+                results.Add(new DeviceReading
                 {
-                    Id = "HID_373B_MOUSE",
-                    Name = "Мышь 8K",
+                    Id = compxFallbackId,
+                    Name = compxFallbackName,
                     Kind = DeviceKind.Mouse,
                     IsOnline = false
-                };
+                });
+            }
+
+            return results;
+        }
+
+        static DeviceReading TryReadCompx(SafeFileHandle h, HIDP_CAPS caps, ushort vid, string prodName)
+        {
+            using (var fs = new FileStream(h, FileAccess.ReadWrite, caps.InputReportByteLength, true))
+            {
+                byte[] req = new byte[caps.OutputReportByteLength];
+                req[0] = 0x08;
+                req[1] = 0x04;
+                req[16] = 0x49;
+
+                byte[] resp = new byte[caps.InputReportByteLength];
+                var ar = fs.BeginRead(resp, 0, resp.Length, null, null);
+
+                fs.Write(req, 0, req.Length);
+                fs.Flush();
+
+                if (!ar.AsyncWaitHandle.WaitOne(1200))
+                    return null;
+
+                int n = fs.EndRead(ar);
+                if (n >= 10 && resp[0] == 0x08 && resp[1] == 0x04)
+                {
+                    int pct = resp[6];
+                    if (pct < 0 || pct > 100)
+                        return null;
+
+                    return new DeviceReading
+                    {
+                        Id = "HID_" + vid.ToString("X4") + "_MOUSE",
+                        Name = !string.IsNullOrEmpty(prodName) ? prodName : (vid == 0x373B ? "Мышь 8K" : "Мышь 2.4G"),
+                        Kind = DeviceKind.Mouse,
+                        Percentage = pct,
+                        IsCharging = resp[7] == 1,
+                        VoltageMv = (resp[8] << 8) | resp[9],
+                        IsOnline = true
+                    };
+                }
             }
             return null;
         }
 
-        static DeviceReading TryReadFromPath(string path)
+        static void TryReadLogitechHidPP(SafeFileHandle h, HIDP_CAPS caps, ushort pid, string prodName, List<DeviceReading> results, HashSet<string> seenIds)
         {
-            using (var h = CreateFile(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero))
+            try
             {
-                if (h.IsInvalid)
-                    return null;
-
-                IntPtr ppd;
-                if (!HidD_GetPreparsedData(h, out ppd))
-                    return null;
-
-                HIDP_CAPS caps;
-                try
-                {
-                    HidP_GetCaps(ppd, out caps);
-                }
-                finally
-                {
-                    HidD_FreePreparsedData(ppd);
-                }
-
-                if (caps.UsagePage != 0xFF02 || caps.OutputReportByteLength < 17 || caps.InputReportByteLength < 17)
-                    return null;
-
                 using (var fs = new FileStream(h, FileAccess.ReadWrite, caps.InputReportByteLength, true))
                 {
-                    byte[] req = new byte[caps.OutputReportByteLength];
-                    req[0] = 0x08;
-                    req[1] = 0x04;
-                    req[16] = 0x49;
-
-                    byte[] resp = new byte[caps.InputReportByteLength];
-                    var ar = fs.BeginRead(resp, 0, resp.Length, null, null);
-
-                    fs.Write(req, 0, req.Length);
-                    fs.Flush();
-
-                    if (!ar.AsyncWaitHandle.WaitOne(1200))
-                        return null;
-
-                    int n = fs.EndRead(ar);
-                    if (n >= 10 && resp[0] == 0x08 && resp[1] == 0x04)
+                    byte[] devIndices = { 0xFF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
+                    foreach (byte devIdx in devIndices)
                     {
-                        int pct = resp[6];
-                        if (pct < 0 || pct > 100)
-                            return null;
-
-                        return new DeviceReading
+                        // Query UNIFIED_BATTERY (0x1004) then BATTERY_STATUS (0x1000)
+                        int featUnified = HidPpGetFeatureIndex(fs, caps, devIdx, 0x1004);
+                        if (featUnified > 0)
                         {
-                            Id = "HID_373B_MOUSE",
-                            Name = "Мышь 8K",
-                            Kind = DeviceKind.Mouse,
-                            Percentage = pct,
-                            IsCharging = resp[7] == 1,
-                            VoltageMv = (resp[8] << 8) | resp[9],
-                            IsOnline = true
-                        };
+                            byte[] resp = HidPpCommand(fs, caps, devIdx, (byte)featUnified, 0x1A, 0, 0);
+                            if (resp != null && resp[4] <= 100)
+                            {
+                                string id = "LOGI_" + pid.ToString("X4") + "_" + devIdx;
+                                if (seenIds.Add(id))
+                                {
+                                    bool chg = resp[6] == 1 || resp[6] == 2 || resp[6] == 3;
+                                    results.Add(new DeviceReading
+                                    {
+                                        Id = id,
+                                        Name = !string.IsNullOrEmpty(prodName) ? prodName : "Logitech",
+                                        Kind = DeviceKind.Mouse,
+                                        Percentage = resp[4],
+                                        IsCharging = chg,
+                                        IsOnline = true
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+
+                        int featLegacy = HidPpGetFeatureIndex(fs, caps, devIdx, 0x1000);
+                        if (featLegacy > 0)
+                        {
+                            byte[] resp = HidPpCommand(fs, caps, devIdx, (byte)featLegacy, 0x0A, 0, 0);
+                            if (resp != null && resp[4] <= 100)
+                            {
+                                string id = "LOGI_" + pid.ToString("X4") + "_" + devIdx;
+                                if (seenIds.Add(id))
+                                {
+                                    bool chg = resp[6] == 1 || resp[6] == 2;
+                                    results.Add(new DeviceReading
+                                    {
+                                        Id = id,
+                                        Name = !string.IsNullOrEmpty(prodName) ? prodName : "Logitech",
+                                        Kind = DeviceKind.Mouse,
+                                        Percentage = resp[4],
+                                        IsCharging = chg,
+                                        IsOnline = true
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
             }
+            catch { }
+        }
 
+        static int HidPpGetFeatureIndex(FileStream fs, HIDP_CAPS caps, byte devIdx, ushort featureId)
+        {
+            byte[] resp = HidPpCommand(fs, caps, devIdx, 0x00, 0x0A, (byte)(featureId >> 8), (byte)(featureId & 0xFF));
+            if (resp != null && resp.Length >= 5 && resp[4] != 0)
+                return resp[4];
+            return 0;
+        }
+
+        static byte[] HidPpCommand(FileStream fs, HIDP_CAPS caps, byte devIdx, byte featIdx, byte funcSwId, byte p0, byte p1)
+        {
+            byte[] req = new byte[caps.OutputReportByteLength];
+            req[0] = 0x11;
+            req[1] = devIdx;
+            req[2] = featIdx;
+            req[3] = funcSwId;
+            req[4] = p0;
+            req[5] = p1;
+
+            byte[] resp = new byte[caps.InputReportByteLength];
+            var ar = fs.BeginRead(resp, 0, resp.Length, null, null);
+            fs.Write(req, 0, req.Length);
+            fs.Flush();
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 250)
+            {
+                int rem = Math.Max(1, 250 - (int)sw.ElapsedMilliseconds);
+                if (!ar.AsyncWaitHandle.WaitOne(rem))
+                    return null;
+
+                int n = fs.EndRead(ar);
+                if (n >= 7 && resp[0] == 0x11 && resp[1] == devIdx && resp[2] == featIdx && (resp[3] & 0x0F) == (funcSwId & 0x0F))
+                    return resp;
+                if (n >= 7 && resp[0] == 0x11 && resp[1] == devIdx && resp[2] == 0xFF) // HID++ error
+                    return null;
+
+                ar = fs.BeginRead(resp, 0, resp.Length, null, null);
+            }
             return null;
+        }
+
+        static DeviceReading TryReadRazer(SafeFileHandle h, HIDP_CAPS caps, ushort pid, string prodName)
+        {
+            try
+            {
+                byte[] req = new byte[91];
+                req[0] = 0x00;
+                req[2] = 0x1F;
+                req[6] = 0x02;
+                req[7] = 0x07;
+                req[8] = 0x80; // Get battery
+                req[89] = RazerCrc(req);
+
+                if (!HidD_SetFeature(h, req, req.Length))
+                    return null;
+
+                Thread.Sleep(45);
+                byte[] resp = new byte[91];
+                resp[0] = 0x00;
+                if (!HidD_GetFeature(h, resp, resp.Length) || resp[1] != 0x02)
+                    return null;
+
+                int pct = (int)Math.Round(resp[10] * 100.0 / 255.0);
+                if (pct < 0 || pct > 100)
+                    return null;
+
+                bool charging = false;
+                byte[] chgReq = new byte[91];
+                chgReq[0] = 0x00;
+                chgReq[2] = 0x1F;
+                chgReq[6] = 0x02;
+                chgReq[7] = 0x07;
+                chgReq[8] = 0x84; // Get charging state
+                chgReq[89] = RazerCrc(chgReq);
+                if (HidD_SetFeature(h, chgReq, chgReq.Length))
+                {
+                    Thread.Sleep(45);
+                    byte[] chgResp = new byte[91];
+                    chgResp[0] = 0x00;
+                    if (HidD_GetFeature(h, chgResp, chgResp.Length) && chgResp[1] == 0x02)
+                        charging = chgResp[10] == 1;
+                }
+
+                return new DeviceReading
+                {
+                    Id = "RAZER_" + pid.ToString("X4"),
+                    Name = !string.IsNullOrEmpty(prodName) ? prodName : "Razer",
+                    Kind = DeviceKind.Mouse,
+                    Percentage = pct,
+                    IsCharging = charging,
+                    IsOnline = true
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        static byte RazerCrc(byte[] buf)
+        {
+            byte crc = 0;
+            for (int i = 3; i < 89; i++)
+                crc ^= buf[i];
+            return crc;
         }
     }
 
