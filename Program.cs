@@ -1687,7 +1687,13 @@ namespace MouseBatteryTray
 
         static string CleanDeviceName(string name)
         {
-            string[] suffixes = { " Hands-Free AG Audio", " Hands-Free", " Stereo", " Avrcp Transport" };
+            string[] prefixes = { "Транспорт AVRCP ", "Головной телефон ", "Наушники " };
+            foreach (var p in prefixes)
+            {
+                if (name.StartsWith(p, StringComparison.OrdinalIgnoreCase) && name.Length > p.Length + 2)
+                    name = name.Substring(p.Length);
+            }
+            string[] suffixes = { " Hands-Free AG Audio", " Hands-Free AG", " Hands-Free", " Stereo", " Avrcp Transport" };
             foreach (var s in suffixes)
             {
                 int idx = name.IndexOf(s, StringComparison.OrdinalIgnoreCase);
@@ -2001,7 +2007,7 @@ namespace MouseBatteryTray
                 Text = "Иконка на каждое",
                 Font = new Font("Segoe UI", 8.5f),
                 AutoSize = true,
-                Location = new Point(12, 11),
+                Location = new Point(0, 11),
                 Cursor = Cursors.Hand
             };
             _chkSeparate.CheckedChanged += (s, e) => { if (!_suppressEvents) _onToggleSeparate(); };
@@ -2011,7 +2017,7 @@ namespace MouseBatteryTray
                 Text = "Автозапуск",
                 Font = new Font("Segoe UI", 8.5f),
                 AutoSize = true,
-                Location = new Point(148, 11),
+                Location = new Point(138, 11),
                 Cursor = Cursors.Hand
             };
             _chkAutostart.CheckedChanged += (s, e) => { if (!_suppressEvents) _onToggleAutostart(); };
@@ -2021,8 +2027,9 @@ namespace MouseBatteryTray
                 Text = "Выход",
                 Font = new Font("Segoe UI", 8.5f),
                 FlatStyle = FlatStyle.Flat,
-                Size = new Size(58, 24),
-                Location = new Point(Width - 70, 8),
+                Size = new Size(64, 24),
+                Location = new Point(_footerPanel.ClientSize.Width - 64, 8),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right,
                 Cursor = Cursors.Hand,
                 TabStop = false
             };
