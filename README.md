@@ -1,7 +1,7 @@
 ﻿# MouseBatteryTray
 
 <p align="center">
-  <img src="assets/preview.png" alt="GearBatteryTray" width="360" />
+  <img src="assets/preview-v2.png" alt="GearBatteryTray" width="360" />
 </p>
 
 Лёгкая утилита для системного трея Windows 10/11, которая показывает заряд беспроводной мыши с 8K-приёмником (`VID_373B` — ATK / VXE и совместимые) и других беспроводных устройств (Bluetooth-наушники, клавиатуры, геймпады и др.).
@@ -35,4 +35,5 @@ build.bat
 ## Примечание
 
 Атлас иконок `assets/tray.pages` взят из проекта [ZGMFX01A/Wireless-Device-Battery-Monitor](https://github.com/ZGMFX01A/Wireless-Device-Battery-Monitor).
+
 
