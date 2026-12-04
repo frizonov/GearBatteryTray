@@ -89,8 +89,9 @@ namespace MouseBatteryTray
         public DateTime? LastChargeTime;
         public DateTime LastChargeSavedAt = DateTime.MinValue;
 
-        // Discharge session tracking for remaining time estimation
-        public DateTime? SessionStartTime;
+        // Active-usage discharge tracking for remaining time estimation
+        public DateTime? LastActiveSampleTime;
+        public double ActiveDischargeSeconds;
         public int? SessionStartPct;
         public double? DrainPctPerHour;
         public DateTime DrainSavedAt = DateTime.MinValue;
@@ -521,7 +522,10 @@ namespace MouseBatteryTray
                 foreach (var kv in _devices)
                 {
                     if (!seenIds.Contains(kv.Key))
+                    {
                         kv.Value.IsOnline = false;
+                        kv.Value.LastActiveSampleTime = null;
+                    }
                 }
 
                 RebuildMenuAndIcons();
@@ -531,6 +535,24 @@ namespace MouseBatteryTray
                 _uiInvoker.BeginInvoke(apply);
             else
                 apply();
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        static uint GetUserIdleMs()
+        {
+            var lii = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            if (!GetLastInputInfo(ref lii))
+                return 0;
+            return unchecked((uint)Environment.TickCount - lii.dwTime);
         }
 
         static void UpdateDrainAndCharge(DeviceState st, int pct, bool charging, int mv, DateTime now)
@@ -545,23 +567,36 @@ namespace MouseBatteryTray
                     SaveDeviceField(st.Id, "LastChargeTicks", now.Ticks);
                 }
 
-                st.SessionStartTime = now;
+                st.LastActiveSampleTime = now;
+                st.ActiveDischargeSeconds = 0;
                 st.SessionStartPct = pct;
             }
             else
             {
-                if (!st.SessionStartTime.HasValue || !st.SessionStartPct.HasValue || pct > st.SessionStartPct.Value)
+                bool userActive = true;
+                if (st.Kind == DeviceKind.Mouse || st.Kind == DeviceKind.Keyboard)
+                    userActive = GetUserIdleMs() < 60000;
+
+                if (st.LastActiveSampleTime.HasValue && userActive)
                 {
-                    st.SessionStartTime = now;
+                    double dt = (now - st.LastActiveSampleTime.Value).TotalSeconds;
+                    if (dt > 0 && dt <= 90)
+                        st.ActiveDischargeSeconds += dt;
+                }
+                st.LastActiveSampleTime = now;
+
+                if (!st.SessionStartPct.HasValue || pct > st.SessionStartPct.Value)
+                {
+                    st.ActiveDischargeSeconds = 0;
                     st.SessionStartPct = pct;
                 }
                 else
                 {
                     int drop = st.SessionStartPct.Value - pct;
-                    double elapsedHours = (now - st.SessionStartTime.Value).TotalHours;
-                    if (drop >= 2 && elapsedHours >= (10.0 / 60.0))
+                    double activeHours = st.ActiveDischargeSeconds / 3600.0;
+                    if (drop >= 2 && activeHours >= (10.0 / 60.0))
                     {
-                        double measuredRate = drop / elapsedHours;
+                        double measuredRate = drop / activeHours;
                         if (measuredRate > 0.05 && measuredRate < 200.0)
                         {
                             if (st.DrainPctPerHour.HasValue)
@@ -572,7 +607,7 @@ namespace MouseBatteryTray
                             if ((now - st.DrainSavedAt).TotalMinutes >= 5)
                             {
                                 st.DrainSavedAt = now;
-                                SaveDeviceField(st.Id, "DrainRate", st.DrainPctPerHour.Value.ToString("R", CultureInfo.InvariantCulture));
+                                SaveDeviceField(st.Id, "ActiveDrainRate", st.DrainPctPerHour.Value.ToString("R", CultureInfo.InvariantCulture));
                             }
                         }
                     }
@@ -1030,7 +1065,7 @@ namespace MouseBatteryTray
                     if (ticks is long && (long)ticks > 0)
                         st.LastChargeTime = new DateTime((long)ticks, DateTimeKind.Local);
 
-                    object rateObj = key.GetValue("DrainRate");
+                    object rateObj = key.GetValue("ActiveDrainRate");
                     double rate;
                     if (rateObj is string && double.TryParse((string)rateObj, NumberStyles.Float, CultureInfo.InvariantCulture, out rate) && rate > 0.05)
                         st.DrainPctPerHour = rate;
